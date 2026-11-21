@@ -81,6 +81,9 @@ WC_GRUPPEN_TEMPLATE = {}
 # wird zusaetzlich in den generierten create_wochenchallenge_v2-Lauf injiziert.
 NAME_NORMALIZE = {}
 
+# Anzeige-Name je internem Namen aus config/config.json (apply_config_roster)
+ROSTER_ANZEIGE = {}
+
 # Initiale Vorpunkte – NUR Legacy-Fallback, falls wc_state_auto.json auf dem
 # Server jemals "alle_vorpunkte" leer/fehlend haette. Im Normalbetrieb nie
 # aktiv, weil das WC-Punkte-Ledger (wc_punkte_ledger.json) seit 01.07.2026 die
@@ -463,7 +466,7 @@ def apply_config_roster(sftp):
     Namensliste mehr im Repo -- bei jedem Fehler bleibt WC_GRUPPEN_TEMPLATE
     leer, und main() bricht danach ueber den REQUIRE_SERVER_ROSTER-Check klar
     ab, statt mit leerem/falschem Roster weiterzulaufen."""
-    global WC_GRUPPEN_TEMPLATE
+    global WC_GRUPPEN_TEMPLATE, ROSTER_ANZEIGE
     try:
         f = sftp.open("config/config.json", "r")
         cfg = json.loads(f.read().decode("utf-8", errors="replace"))
@@ -479,17 +482,22 @@ def apply_config_roster(sftp):
         gruppen_raw = cfg.get("gruppen") or ["G1", "G2", "G3", "G4"]
         gruppen = [g["name"] if isinstance(g, dict) else g for g in gruppen_raw]
         tmpl = {g: [] for g in gruppen}
+        anz = {}
         for p in cfg.get("personen", []):
-            if p.get("rolle") != "turner":
+            # Gleiche Regel wie index.php: alles ausser "trainer" ist Turner
+            # (fehlende "rolle" = Turner).
+            if (p.get("rolle") or "turner") == "trainer":
                 continue
             ni = p.get("name_intern") or p.get("anzeige")
             g  = p.get("gruppe")
             if ni and g is not None:
                 tmpl.setdefault(g, []).append(ni)
+                anz[ni] = (p.get("anzeige") or ni).strip()
         if not any(tmpl.values()):
             print("[CONFIG] config.json ohne Turner.")
             return
         WC_GRUPPEN_TEMPLATE = tmpl
+        ROSTER_ANZEIGE = anz
         print(f"[CONFIG] WC-Roster aus config.json: {sum(len(v) for v in tmpl.values())} Turner.")
     except Exception as e:
         print(f"[CONFIG] Fehler beim Aufbau ({e!r}).")
@@ -525,6 +533,86 @@ def apply_name_aliases(sftp):
               f"{len(OLD_KEY_MAP)} Alt-Format-Migrationen.")
     except Exception as e:
         print(f"[CONFIG] Fehler beim Aufbau der Name-Aliase ({e!r}).")
+
+
+def _alias_key(text):
+    """Gleiche Normalisierung wie parse_email_body: klein, ohne Klammern."""
+    t = re.sub(r'[()]', '', str(text).lower())
+    return re.sub(r'\s+', ' ', t).strip()
+
+
+def sync_name_map_with_roster():
+    """Haelt die Namenserkennung IMMER deckungsgleich mit dem Admin-Bereich
+    (config/config.json):
+      - Aliase aus name_aliases.json, deren Person nicht mehr in config.json
+        steht, fallen weg (ausgetretene Kinder).
+      - Aliase zeigen immer auf die AKTUELLE Gruppe der Person (Gruppenwechsel
+        im Admin-Bereich wirken sofort).
+      - Jedes Kind aus config.json bekommt automatisch Schreibweisen
+        (interner Name, Anzeige-Name, Vorname + Gruppe, Vorname allein wenn
+        eindeutig) -- neue Kinder muessen nicht mehr von Hand in
+        name_aliases.json nachgetragen werden.
+    Handgepflegte Aliase haben Vorrang vor den automatischen."""
+    global NAME_MAP, AMBIGUOUS_NAMES, NAME_NORMALIZE
+    roster = {}
+    for grp, names in WC_GRUPPEN_TEMPLATE.items():
+        for n in names:
+            roster[n] = grp
+    if not roster:
+        return
+    nm, dropped, moved = {}, 0, 0
+    for k, (grp, canon) in NAME_MAP.items():
+        if canon not in roster:
+            dropped += 1
+            continue
+        if roster[canon] != grp:
+            moved += 1
+        nm[k] = (roster[canon], canon)
+    manual_keys = set(nm)
+
+    vorname_count = {}
+    for canon in roster:
+        v = _alias_key(canon.split(" ")[0])
+        if v:
+            vorname_count[v] = vorname_count.get(v, 0) + 1
+
+    added = 0
+    def _add(key, grp, canon):
+        nonlocal added
+        key = _alias_key(key)
+        if key and key not in nm:
+            nm[key] = (grp, canon)
+            added += 1
+
+    amb = set(AMBIGUOUS_NAMES)
+    for canon, grp in roster.items():
+        _add(canon, grp, canon)
+        anz = ROSTER_ANZEIGE.get(canon, canon)
+        _add(anz, grp, canon)
+        vorname = _alias_key(canon.split(" ")[0])
+        if not vorname:
+            continue
+        _add(f"{vorname} {grp}", grp, canon)
+        if vorname_count.get(vorname, 0) == 1:
+            if vorname not in manual_keys:
+                amb.discard(vorname)
+            _add(vorname, grp, canon)
+        else:
+            if vorname not in manual_keys:
+                nm.pop(vorname, None)
+                amb.add(vorname)
+    # Mehrdeutig nur, was nicht (mehr) eindeutig zugeordnet ist
+    AMBIGUOUS_NAMES = {a for a in amb if a not in nm}
+    NAME_MAP = nm
+
+    # Abmeldungen stehen im Anzeige-Format -> auf internen Namen abbilden
+    for canon in roster:
+        anz = ROSTER_ANZEIGE.get(canon, canon)
+        if anz != canon and anz not in NAME_NORMALIZE:
+            NAME_NORMALIZE[anz] = canon
+    print(f"[CONFIG] Namenserkennung an config.json angeglichen: {len(nm)} Schreibweisen, "
+          f"{added} automatisch ergaenzt, {dropped} ausgetragene entfernt, "
+          f"{moved} auf neue Gruppe umgestellt.")
 
 
 def require_server_roster():
@@ -665,6 +753,7 @@ def main():
     ssh, sftp = get_sftp()
     apply_config_roster(sftp)
     apply_name_aliases(sftp)
+    sync_name_map_with_roster()
     require_server_roster()
     logschutz.namen_setzen([n for v in WC_GRUPPEN_TEMPLATE.values() for n in v]
                            + list(NAME_MAP) + [v[1] for v in NAME_MAP.values()]
