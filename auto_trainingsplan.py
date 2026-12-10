@@ -517,6 +517,8 @@ def build_entfall_pdf(datum, datum_kurz, wochentag, notiz=""):
     # Zeilenhoehe an Anmerkungs-Laenge anpassen (mehrzeilige Anmerkungen)
     _lines = b3_text.count("\n") + 1 + (len(b3_text) // 55)
     ws.row_dimensions[3].height = max(28, _lines * 20)
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4   # sonst US-Letter (LibreOffice-Standard)
     ws.page_setup.fitToPage = True
     ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 1
     ws.sheet_properties.pageSetUpPr.fitToPage = True
@@ -1768,6 +1770,8 @@ def build_excel(datum, wochentag, geraet_1, geraet_2, abwesend,
             row += 1
 
     ws.page_setup.orientation = "landscape"
+    # DIN A4 fest setzen: ohne Angabe nimmt LibreOffice auf dem Runner US-Letter
+    ws.page_setup.paperSize   = ws.PAPERSIZE_A4
     ws.page_setup.fitToPage   = True
     ws.page_setup.fitToWidth  = 1
     ws.page_setup.fitToHeight = 1
