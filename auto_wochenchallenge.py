@@ -1123,11 +1123,22 @@ def main():
     for grp, members in gruppen.items():
         for name, tage in members.items():
             _results[name] = len(tage)
+    # Hand-Korrekturen (+/- im Board der Website, mp_board.php) dieser Woche
+    # bleiben bei einer erneuten Auswertung erhalten und werden aufgerechnet.
+    _korr = (ledger.get("weeks", {}).get(week_iso) or {}).get("korrektur") or {}
+    for name, delta in _korr.items():
+        try:
+            _results[name] = max(0, int(_results.get(name, 0)) + int(delta))
+            print(f"[KORREKTUR] {name}: {int(delta):+d} (Board)")
+        except (TypeError, ValueError):
+            pass
     ledger.setdefault("weeks", {})[week_iso] = {
         "label": week_start.strftime("%d.%m"),
         "start": week_start.strftime("%d.%m.%Y"),
         "end": (week_start + timedelta(days=num_days - 1)).strftime("%d.%m.%Y"),
         "tage": num_days, "results": _results}
+    if _korr:
+        ledger["weeks"][week_iso]["korrektur"] = _korr
     ledger["order"] = sorted(ledger["weeks"].keys())
     import json as _json
     with open("/tmp/wc_punkte_ledger.json", "w", encoding="utf-8") as _lf:
