@@ -52,6 +52,20 @@ WC_SOURCE         = os.environ.get("WC_SOURCE", "email")
 GH_MODELS_TOKEN   = os.environ.get("GH_MODELS_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")
 CHAT_REMOTE       = os.environ.get("WC_CHAT_REMOTE", "wc_chat_input.json")
 
+# --- Nachtrag (seit 17.12.2026): einzelnen Trainingstag nachtraeglich gutschreiben ---
+# Workflow "Automatische Wochenchallenge" manuell starten, Eingaben
+# nachtrag_kuerzel (Initialen, z.B. "A.B.") + nachtrag_datum ("TT.MM").
+# Bewusst NUR Initialen: Repo und Action-Logs sind oeffentlich. Der volle Name
+# wird zur Laufzeit aus dem Server-Roster aufgeloest (muss eindeutig sein) und
+# nur auf dem Server in wc_nachtraege.json gespeichert. Jeder Lauf fuegt die
+# gespeicherten Nachtraege der verarbeiteten Woche wieder hinzu, damit ein
+# erneutes Auswerten derselben Woche den Nachtrag nicht verliert.
+NACHTRAG_KUERZEL  = os.environ.get("WC_NACHTRAG_KUERZEL", "").strip()
+NACHTRAG_DATUM    = os.environ.get("WC_NACHTRAG_DATUM", "").strip()
+NACHTRAG_REMOTE   = "wc_nachtraege.json"
+if NACHTRAG_KUERZEL or NACHTRAG_DATUM:
+    WC_SOURCE = "chat"   # Nachtrag wertet den zuletzt eingefuegten Chat neu aus
+
 # ════════════════════════════════════════════════════════════════
 #  NAME-MAPPING (Phase 2, 24.08.2026: aus dem oeffentlichen Repo ausgelagert)
 #  Schlüssel: lowercase wie er im Mail vorkommen kann
@@ -732,6 +746,93 @@ def fetch_chat_body(sftp):
 
 
 
+# ════════════════════════════════════════════════════════════════
+#  NACHTRAG (einzelne Trainingstage nachtraeglich gutschreiben)
+# ════════════════════════════════════════════════════════════════
+
+def _kuerzel_norm(k):
+    return re.sub(r"[^A-Za-zÄÖÜäöüß]", "", k or "").upper()
+
+def nachtrag_person(kuerzel):
+    """Sucht (gruppe, interner_name) zu den Initialen im Server-Roster.
+    Wirft ValueError, wenn kein oder mehr als ein Treffer."""
+    ziel = _kuerzel_norm(kuerzel)
+    treffer = []
+    for grp, names in WC_GRUPPEN_TEMPLATE.items():
+        for n in names:
+            basis = re.sub(r"\s*\(G\d+\)\s*$", "", n)
+            if ziel and _kuerzel_norm(logschutz._initialen(basis)) == ziel:
+                treffer.append((grp, n))
+    if len(treffer) != 1:
+        raise ValueError(f"Kuerzel {kuerzel!r}: {len(treffer)} Treffer im Roster "
+                         "(muss genau 1 sein)")
+    return treffer[0]
+
+def nachtrag_datum(text, heute=None):
+    """'14.12' / '14.12.' / '14.12.2026' -> date (Jahr: juengstes nicht in der Zukunft)."""
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.?(\d{2,4})?$", (text or "").strip())
+    if not m:
+        raise ValueError(f"Datum {text!r} nicht im Format TT.MM")
+    heute = heute or date.today()
+    tag, mon = int(m.group(1)), int(m.group(2))
+    if m.group(3):
+        jahr = int(m.group(3)); jahr += 2000 if jahr < 100 else 0
+        return date(jahr, mon, tag)
+    d = date(heute.year, mon, tag)
+    return d if d <= heute else date(heute.year - 1, mon, tag)
+
+def lade_nachtraege(sftp):
+    try:
+        f = sftp.open(NACHTRAG_REMOTE, "r")
+        data = json.loads(f.read().decode("utf-8")); f.close()
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def speichere_nachtraege(sftp, liste):
+    f = sftp.open(NACHTRAG_REMOTE, "wb")
+    f.write(json.dumps(liste, ensure_ascii=False, indent=1).encode("utf-8"))
+    f.close()
+
+def nachtrag_vorbereiten(sftp):
+    """Nachtrag-Modus: Person aufloesen, in wc_nachtraege.json speichern und den
+    zuletzt verarbeiteten Chat wieder als Eingabe bereitlegen. Gibt das
+    gespeicherte Element zurueck; wirft ValueError bei Fehlern."""
+    d = nachtrag_datum(NACHTRAG_DATUM)
+    grp, name = nachtrag_person(NACHTRAG_KUERZEL)
+    eintrag = {"datum": d.isoformat(), "gruppe": grp, "name": name,
+               "eingetragen": date.today().isoformat()}
+    liste = lade_nachtraege(sftp)
+    if not any(e.get("datum") == eintrag["datum"] and e.get("name") == name for e in liste):
+        liste.append(eintrag)
+        speichere_nachtraege(sftp, liste)
+    print(f"[NACHTRAG] {name} ({grp}) am {d.strftime('%d.%m.%Y')} gespeichert.")
+    try:
+        sftp.stat(CHAT_REMOTE)
+    except Exception:
+        try:
+            sftp.rename(CHAT_REMOTE + ".processed", CHAT_REMOTE)
+            print(f"[NACHTRAG] {CHAT_REMOTE}.processed wieder bereitgelegt.")
+        except Exception as e:
+            raise ValueError(f"Kein Chat zum Neu-Auswerten vorhanden ({e!r})")
+    return eintrag
+
+def nachtraege_anwenden(entries, nachtraege, week_start, num_days):
+    """Haengt gespeicherte Nachtraege der Woche an entries an (ohne Doppel).
+    Gibt (entries, hinzugefuegt_liste) zurueck."""
+    ende = week_start + timedelta(days=num_days - 1)
+    vorhanden = {(d, n) for d, _, n in entries}
+    neu = []
+    for e in nachtraege:
+        try:
+            d = date.fromisoformat(e["datum"]); grp = e["gruppe"]; name = e["name"]
+        except Exception:
+            continue
+        if week_start <= d <= ende and (d, name) not in vorhanden:
+            neu.append((d, grp, name)); vorhanden.add((d, name))
+    return entries + neu, neu
+
+
 def main():
     print(f"=== Auto-Wochenchallenge | {date.today()} ===\n")
 
@@ -759,6 +860,21 @@ def main():
                            + list(NAME_MAP) + [v[1] for v in NAME_MAP.values()]
                            + list(NAME_NORMALIZE) + list(NAME_NORMALIZE.values()))
     wc_state  = load_wc_state(sftp)
+
+    nachtrag = None
+    if NACHTRAG_KUERZEL or NACHTRAG_DATUM:
+        try:
+            nachtrag = nachtrag_vorbereiten(sftp)
+        except ValueError as e:
+            print(f"[ERROR] Nachtrag: {e}")
+            melde_problem(
+                BEREICH,
+                "Der Wochenchallenge-Nachtrag konnte nicht eingetragen werden "
+                "(Kuerzel nicht eindeutig, Datum falsch oder kein Chat vorhanden). "
+                "Bitte Claude fragen und diese Meldung hineinkopieren.",
+                str(e)[:1000], sftp=sftp)
+            sftp.close(); ssh.close()
+            sys.exit(1)
 
     if WC_SOURCE == "chat":
         print("Lese WhatsApp-Chat (admin.php) + KI-Auswertung (GitHub Models)...")
@@ -834,8 +950,26 @@ def main():
 
     print(f"\nWoche: {start_datum} – {end_datum} (ab {week_start_short})")
 
+    # Gespeicherte Nachtraege dieser Woche ergaenzen (gehen mit in den Hash ein)
+    entries, nachgetragen = nachtraege_anwenden(entries, lade_nachtraege(sftp),
+                                               week_start, num_days)
+    for d, grp, name in nachgetragen:
+        print(f"[NACHTRAG] + {d.strftime('%d.%m.%Y')} – {grp}: {name}")
+    if nachtrag and not (week_start.isoformat() <= nachtrag["datum"]
+                         <= end_date.isoformat()):
+        msg = (f"Nachtrag-Datum {nachtrag['datum']} liegt nicht in der Woche "
+               f"{start_datum}-{end_datum} des zuletzt eingefuegten Chats.")
+        print(f"[ERROR] {msg}")
+        melde_problem(
+            BEREICH,
+            "Der Wochenchallenge-Nachtrag passt nicht zur zuletzt ausgewerteten Woche. "
+            "Bitte Claude fragen und diese Meldung hineinkopieren.", msg, sftp=sftp)
+        sftp.close(); ssh.close()
+        sys.exit(1)
+
     # E-Mail-Hash berechnen (um neue Inhalte bei gleicher Woche zu erkennen)
-    email_hash = hashlib.md5(body.encode("utf-8")).hexdigest()
+    _nt = "".join(f"\n#nachtrag {d.isoformat()} {n}" for d, _, n in nachgetragen)
+    email_hash = hashlib.md5((body + _nt).encode("utf-8")).hexdigest()
 
     # Schon verarbeitet?
     last_week = wc_state.get("last_processed_week_start")

@@ -5,8 +5,19 @@ on:
   repository_dispatch:
     types: [wochenchallenge, wochenchallenge_chat]
 
-  # Manueller Start über GitHub (zum Testen)
+  # Manueller Start über GitHub (zum Testen) bzw. Nachtrag eines einzelnen Tages:
+  # nur INITIALEN eintragen (Repo/Logs sind öffentlich), z.B. "A.B." + "14.12".
+  # Wertet dann den zuletzt eingefügten Chat mit dem Nachtrag neu aus.
   workflow_dispatch:
+    inputs:
+      nachtrag_kuerzel:
+        description: 'Nachtrag: Initialen des Kindes (z.B. A.B.), sonst leer lassen'
+        required: false
+        default: ''
+      nachtrag_datum:
+        description: 'Nachtrag: Trainingstag (TT.MM)'
+        required: false
+        default: ''
 
   # Fallback: Mi 22:00 Uhr CEST (= 20:00 UTC) automatisch prüfen
   schedule:
@@ -36,6 +47,8 @@ jobs:
       - name: Wochenchallenge generieren und hochladen
         env:
           WC_SOURCE:          ${{ github.event.action == 'wochenchallenge_chat' && 'chat' || 'email' }}
+          WC_NACHTRAG_KUERZEL: ${{ github.event.inputs.nachtrag_kuerzel }}
+          WC_NACHTRAG_DATUM:   ${{ github.event.inputs.nachtrag_datum }}
           GH_MODELS_TOKEN:    ${{ secrets.GH_MODELS_TOKEN }}
           GITHUB_TOKEN:       ${{ secrets.GITHUB_TOKEN }}
           SSH_HOST:           ${{ secrets.SSH_HOST }}
