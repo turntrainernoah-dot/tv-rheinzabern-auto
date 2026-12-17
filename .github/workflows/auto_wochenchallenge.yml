@@ -3,7 +3,9 @@ name: Automatische Wochenchallenge
 on:
   # Ausgelöst durch Google Apps Script (WC_trigger.gs) wenn WC-Mail ankommt
   repository_dispatch:
-    types: [wochenchallenge, wochenchallenge_chat]
+    types: [wochenchallenge, wochenchallenge_chat, wochenchallenge_korrektur]
+    # wochenchallenge_korrektur: +/- im Board der Website (mp_board.php) -> Liste der
+    # neuesten Woche neu bauen
 
   # Manueller Start über GitHub (zum Testen) bzw. Nachtrag eines einzelnen Tages:
   # nur INITIALEN eintragen (Repo/Logs sind öffentlich), z.B. "A.B." + "14.12".
@@ -22,6 +24,12 @@ on:
   # Fallback: Mi 22:00 Uhr CEST (= 20:00 UTC) automatisch prüfen
   schedule:
     - cron: '0 20 * * 3'
+
+# Nie zwei Auswertungen gleichzeitig (Board-Klicks schnell hintereinander):
+# ein weiterer Start wartet, bis der laufende fertig ist.
+concurrency:
+  group: wochenchallenge
+  cancel-in-progress: false
 
 jobs:
   generate-wc:
@@ -44,9 +52,13 @@ jobs:
       - name: Pakete installieren
         run: pip install paramiko>=3.0 openpyxl>=3.1 reportlab
 
+      - name: Kurz warten (weitere Board-Klicks sammeln)
+        if: github.event.action == 'wochenchallenge_korrektur'
+        run: sleep 40
+
       - name: Wochenchallenge generieren und hochladen
         env:
-          WC_SOURCE:          ${{ github.event.action == 'wochenchallenge_chat' && 'chat' || 'email' }}
+          WC_SOURCE:          ${{ github.event.action == 'wochenchallenge_chat' && 'chat' || (github.event.action == 'wochenchallenge_korrektur' && 'ledger' || 'email') }}
           WC_NACHTRAG_KUERZEL: ${{ github.event.inputs.nachtrag_kuerzel }}
           WC_NACHTRAG_DATUM:   ${{ github.event.inputs.nachtrag_datum }}
           GH_MODELS_TOKEN:    ${{ secrets.GH_MODELS_TOKEN }}

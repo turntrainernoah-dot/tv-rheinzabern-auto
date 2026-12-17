@@ -833,12 +833,64 @@ def nachtraege_anwenden(entries, nachtraege, week_start, num_days):
     return entries + neu, neu
 
 
+# ════════════════════════════════════════════════════════════════
+#  BOARD-KORREKTUR (+/- auf der Website, mp_board.php) -> Liste neu bauen
+#  WC_SOURCE=ledger (repository_dispatch "wochenchallenge_korrektur"): baut die
+#  NEUESTE Ledger-Woche aus den dort gespeicherten Tagen (tage_detail) neu,
+#  inkl. korrektur. Fehlt tage_detail (Wochen vor 17.12.2026), wird der zuletzt
+#  eingefuegte Chat neu ausgewertet (nur wenn er zur selben Woche gehoert).
+# ════════════════════════════════════════════════════════════════
+
+def _neueste_woche(ledger):
+    weeks = ledger.get("weeks") or {}
+    if not weeks:
+        return None, {}
+    k = max(weeks)
+    return k, (weeks[k] or {})
+
+def eintraege_aus_ledger(ledger):
+    """(entries, body) aus tage_detail der neuesten Ledger-Woche, sonst (None, None)."""
+    k, w = _neueste_woche(ledger)
+    detail = w.get("tage_detail") if k else None
+    if not isinstance(detail, dict):
+        return None, None
+    start = date.fromisoformat(k)
+    gruppe_von = {n: g for g, names in WC_GRUPPEN_TEMPLATE.items() for n in names}
+    entries = []
+    for name, tage in detail.items():
+        g = gruppe_von.get(name)
+        if not g:
+            continue
+        for i in tage or []:
+            entries.append((start + timedelta(days=int(i)), g, name))
+    entries.sort(key=lambda e: (e[0], e[1], e[2]))
+    body = "\n".join(f"{d.strftime('%d.%m')} {g} {n}" for d, g, n in entries)
+    return entries, "#ledger\n" + body
+
+def korrektur_anwenden(gruppen, korr, num_days):
+    """+k: k freie Tage (von vorne) ankreuzen, -k: k Tage (von hinten) entfernen."""
+    for grp, members in gruppen.items():
+        for name, tage in members.items():
+            try:
+                k = int(korr.get(name, 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            while k > 0 and len(tage) < num_days:
+                frei = [i for i in range(num_days) if i not in tage]
+                tage.append(frei[0]); tage.sort(); k -= 1
+            while k < 0 and tage:
+                tage.pop(); k += 1
+            if korr.get(name):
+                print(f"[KORREKTUR] {name}: {int(korr[name]):+d} (Board)")
+    return gruppen
+
+
 def main():
     print(f"=== Auto-Wochenchallenge | {date.today()} ===\n")
 
     print(f"[MODE] WC_SOURCE = {WC_SOURCE}")
 
-    if WC_SOURCE != "chat" and (not GMAIL_USER or not GMAIL_APP_PASSWORD):
+    if WC_SOURCE not in ("chat", "ledger") and (not GMAIL_USER or not GMAIL_APP_PASSWORD):
         print("[ERROR] GMAIL_USER oder GMAIL_APP_PASSWORD nicht gesetzt.")
         melde_problem(
             BEREICH,
@@ -876,7 +928,31 @@ def main():
             sftp.close(); ssh.close()
             sys.exit(1)
 
-    if WC_SOURCE == "chat":
+    entries = None
+    soll_woche = None
+    if WC_SOURCE == "ledger":
+        soll_woche, _ = _neueste_woche(_load_server_ledger(sftp))
+        entries, body = eintraege_aus_ledger(_load_server_ledger(sftp))
+        if entries is not None:
+            print(f"[KORREKTUR] Baue Woche {soll_woche} aus dem Ledger neu.")
+            mail_id = b"ledger"
+        else:
+            print(f"[KORREKTUR] Woche {soll_woche} ohne tage_detail -> Chat neu auswerten.")
+            try:
+                sftp.stat(CHAT_REMOTE)
+            except Exception:
+                try:
+                    sftp.rename(CHAT_REMOTE + ".processed", CHAT_REMOTE)
+                except Exception as e:
+                    print(f"[KORREKTUR] Kein Chat vorhanden ({e!r}) -- Liste bleibt unveraendert.")
+                    sftp.close(); ssh.close()
+                    return
+            body, chat_info = fetch_chat_body(sftp)
+            if not body:
+                sftp.close(); ssh.close()
+                return
+            mail_id = b"chat"
+    elif WC_SOURCE == "chat":
         print("Lese WhatsApp-Chat (admin.php) + KI-Auswertung (GitHub Models)...")
         body, chat_info = fetch_chat_body(sftp)
         if not body:
@@ -900,7 +976,8 @@ def main():
 
     # Parsen
     try:
-        entries = parse_email_body(body)
+        if entries is None:
+            entries = parse_email_body(body)
     except ValueError as e:
         print(f"[ERROR] Parse-Fehler: {e}")
         melde_problem(
@@ -968,7 +1045,16 @@ def main():
         sys.exit(1)
 
     # E-Mail-Hash berechnen (um neue Inhalte bei gleicher Woche zu erkennen)
+    if soll_woche and week_start.isoformat() != soll_woche:
+        print(f"[KORREKTUR] Chat gehoert zu Woche {week_start.isoformat()}, nicht zur "
+              f"neuesten Ledger-Woche {soll_woche} -- Liste bleibt unveraendert.")
+        sftp.close(); ssh.close()
+        return
     _nt = "".join(f"\n#nachtrag {d.isoformat()} {n}" for d, _, n in nachgetragen)
+    _korr0 = ((_load_server_ledger(sftp).get("weeks") or {}).get(week_start.isoformat())
+              or {}).get("korrektur") or {}
+    if _korr0:
+        _nt += "\n#korrektur " + json.dumps(_korr0, sort_keys=True, ensure_ascii=False)
     email_hash = hashlib.md5((body + _nt).encode("utf-8")).hexdigest()
 
     # Schon verarbeitet?
@@ -992,6 +1078,8 @@ def main():
 
     # GRUPPEN-Dict aufbauen
     gruppen = build_gruppen(entries, week_start, num_days)
+    tage_detail = {n: list(t) for m in gruppen.values() for n, t in m.items() if t}
+    korrektur_anwenden(gruppen, _korr0, num_days)
 
     # VORHERIGE_PUNKTE aus State
     # WICHTIG: .get() mit Default hilft nur wenn Key fehlt, nicht wenn Value leer ({})
@@ -1119,24 +1207,27 @@ def main():
 
     # Woche ins zentrale LEDGER schreiben (idempotent) + hochladen -> Board/"letzte Woche"
     week_iso = week_start.strftime("%Y-%m-%d")
+    # Ledger frisch laden (Board-Klicks waehrend des Laufs nicht ueberschreiben)
+    # und results = Original-Tage (tage_detail) + aktuelle korrektur.
+    _frisch = _load_server_ledger(sftp)
+    if isinstance(_frisch.get("weeks"), dict):
+        ledger = _frisch
+    _korr = (ledger.get("weeks", {}).get(week_iso) or {}).get("korrektur") or {}
+    _quelle = gruppen
+    if _korr != _korr0:
+        _quelle = {grp: {n: list(tage_detail.get(n, [])) for n in members}
+                   for grp, members in gruppen.items()}
+        korrektur_anwenden(_quelle, _korr, num_days)
     _results = {}
-    for grp, members in gruppen.items():
+    for grp, members in _quelle.items():
         for name, tage in members.items():
             _results[name] = len(tage)
-    # Hand-Korrekturen (+/- im Board der Website, mp_board.php) dieser Woche
-    # bleiben bei einer erneuten Auswertung erhalten und werden aufgerechnet.
-    _korr = (ledger.get("weeks", {}).get(week_iso) or {}).get("korrektur") or {}
-    for name, delta in _korr.items():
-        try:
-            _results[name] = max(0, int(_results.get(name, 0)) + int(delta))
-            print(f"[KORREKTUR] {name}: {int(delta):+d} (Board)")
-        except (TypeError, ValueError):
-            pass
     ledger.setdefault("weeks", {})[week_iso] = {
         "label": week_start.strftime("%d.%m"),
         "start": week_start.strftime("%d.%m.%Y"),
         "end": (week_start + timedelta(days=num_days - 1)).strftime("%d.%m.%Y"),
         "tage": num_days, "results": _results}
+    ledger["weeks"][week_iso]["tage_detail"] = tage_detail
     if _korr:
         ledger["weeks"][week_iso]["korrektur"] = _korr
     ledger["order"] = sorted(ledger["weeks"].keys())
